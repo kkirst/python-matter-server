@@ -325,20 +325,44 @@ class MatterDeviceController:
 
     @api_command(APICommand.COMMISSION_WITH_CODE)
     async def commission_with_code(
-        self, code: str, network_only: bool = False
+        self, code: str, network_only: bool = False, node_id: int | None = None
     ) -> MatterNodeData:
         """
         Commission a device using a QR Code or Manual Pairing Code.
 
         :param code: The QR Code or Manual Pairing Code for device commissioning.
         :param network_only: If True, restricts device discovery to network only.
+        :param node_id: Fork: commission under this Node ID instead of the next
+            free one. For re-pairing a device that lost its fabric under the id
+            everything else already knows it by: remove the dead node first.
 
         :return: The NodeInfo of the commissioned device.
         """
         if not network_only and not self.server.bluetooth_enabled:
             raise NodeCommissionFailed("Bluetooth commissioning is not available.")
 
-        node_id = self._get_next_node_id()
+        if node_id is None:
+            node_id = self._get_next_node_id()
+        else:
+            if not 0 < node_id < TEST_NODE_START:
+                raise NodeCommissionFailed(f"Node ID {node_id} is out of range.")
+            if node_id in self._nodes:
+                raise NodeCommissionFailed(
+                    f"Node ID {node_id} is in use; remove the node first."
+                )
+            # The id may have belonged to a device that lost its fabric: drop any
+            # session the stack still holds for it, or the new device's operational
+            # setup could be tried over the dead one's.
+            try:
+                await self._chip_device_controller._call_sdk(  # noqa: SLF001
+                    self._chip_device_controller._chip_controller.ExpireSessions,  # noqa: SLF001
+                    node_id,
+                )
+            except ChipStackError as err:
+                LOGGER.debug("No sessions to expire for Node ID %s: %s", node_id, err)
+            # Never hand this id out again on its own.
+            if node_id > cast(int, self.server.storage.get(DATA_KEY_LAST_NODE_ID, 0)):
+                self.server.storage.set(DATA_KEY_LAST_NODE_ID, node_id, force=True)
         LOGGER.info(
             "Starting Matter commissioning with code using Node ID %s.",
             node_id,
